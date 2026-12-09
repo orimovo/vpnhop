@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# One run per pull request (or per push to main); a newer push cancels the older run.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Pull requests from forks run on a GitHub-hosted runner, so untrusted code never runs on home-ci.
+  check:
+    name: Typecheck and unit tests
+    timeout-minutes: 10
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || 'home-ci-linux' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  # Real WireGuard, OpenVPN and IPsec servers in Docker (scripts/e2e.ts).
+  e2e:
+    name: End-to-end (Docker)
+    timeout-minutes: 30
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || 'home-ci-linux' }}
+    # The suite uses fixed container names and port 18080, so only one run at a time on a host.
+    concurrency:
+      group: vpnhop-e2e-${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'hosted' || 'home-ci' }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: npm ci
+
+      - name: Build the e2e image
+        run: docker build -t vpnhop-e2e-ci:${{ github.run_id }} -f .github/e2e.Dockerfile .github
+
+      # On the host network, as the runner's own user, with the runner's Docker socket (on
+      # runner-warden, DOCKER_HOST names its per-runner proxy socket): vpnhop's tunnel
+      # containers are siblings, and the loopback ports they publish are reachable.
+      - name: Run the e2e suite
+        run: |
+          sock="${DOCKER_HOST#unix://}"; sock="${sock:-/var/run/docker.sock}"
+          docker run --rm --network host \
+            --user "$(id -u):$(id -g)" --group-add "$(stat -c %g "$sock")" \
+            -e HOME=/tmp -e CI -e DOCKER_HOST="unix://$sock" \
+            -v "$sock:$sock" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            vpnhop-e2e-ci:${{ github.run_id }} node scripts/e2e.ts
+
+      - name: Remove leftovers
+        if: always()
+        run: |
+          docker ps -aq --filter name=vpnhopsrv- --filter name=vpnhop-e2e- | xargs -r docker rm -f
+          docker image rm -f vpnhop-e2e-ci:${{ github.run_id }} || true

@@ -3,7 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { loadConfig } from '../src/config.ts';
+import { keyhopName, loadConfig } from '../src/config.ts';
 import { createKeyhop } from '../src/keyhop.ts';
 import { saveProfile } from '../src/profiles.ts';
 import { createDocker } from '../src/docker.ts';
@@ -12,10 +12,18 @@ import { createResolver } from '../src/secrets.ts';
 import { Tunnels } from '../src/tunnels.ts';
 
 const docker = createDocker();
-const dir = fileURLToPath(new URL('../.e2e/', import.meta.url));
+const servers: string[] = [];
+// VPNHOP_E2E_ID keeps parallel runs on one Docker host apart (CI sets it): it goes into every
+// container and profile name. Unset, the names are the plain ones other repos' checks use.
+const id = (process.env.VPNHOP_E2E_ID ?? '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 20);
+const dir = fileURLToPath(new URL(`../.e2e${id ? `-${id}` : ''}/`, import.meta.url));
+const WG = `e2e${id}-wg`;
+const OVPN = `e2e${id}-ovpn`;
+const IKE = `e2e${id}-ike`;
 rmSync(dir, { recursive: true, force: true });
 mkdirSync(dir, { recursive: true });
-const servers: string[] = [];
+// Browser mode's "fixed" port: a set one, different per run.
+const EXPOSE_PORT = id ? 20000 + (parseInt(id, 36) % 30000) : 18080;
 
 async function sh(args: string[], input?: string): Promise<string> {
   const r = await docker(args, { input, timeoutMs: 300_000 });
@@ -24,7 +32,7 @@ async function sh(args: string[], input?: string): Promise<string> {
 }
 
 async function server(name: string, image: string, script: string): Promise<string> {
-  const container = `vpnhopsrv-${name}`;
+  const container = `vpnhopsrv${id}-${name}`;
   await docker(['rm', '-f', container]);
   servers.push(container);
   await sh(['run', '-d', '--name', container, '--cap-add', 'NET_ADMIN', '--device', '/dev/net/tun',
@@ -93,7 +101,7 @@ EOF
     openvpn --config /server.conf --daemon --log /tmp/ovpn.log
     for i in $(seq 1 40); do ip addr show tun0 >/dev/null 2>&1 && break; sleep 0.25; done
     ${httpd('10.98.0.1', 'hello over openvpn')}`);
-  const pki = async (f: string) => sh(['exec', 'vpnhopsrv-ovpn', 'cat', `/pki/${f}`]);
+  const pki = async (f: string) => sh(['exec', `vpnhopsrv${id}-ovpn`, 'cat', `/pki/${f}`]);
   mkdirSync(`${dir}ovpn`, { recursive: true });
   writeFileSync(`${dir}ovpn/client.crt`, await pki('client.crt'));
   writeFileSync(`${dir}ovpn/client.key`, await pki('client.key'));
@@ -124,7 +132,7 @@ EOF
     /usr/lib/strongswan/charon >/tmp/charon.log 2>&1 &
     for i in $(seq 1 50); do [ -S /var/run/charon.vici ] && break; sleep 0.2; done
     swanctl --load-all >/dev/null && ${httpd('10.97.1.1', 'hello over ipsec')}`);
-  const ikeIp = await sh(['inspect', '-f', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', 'vpnhopsrv-ike']);
+  const ikeIp = await sh(['inspect', '-f', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', `vpnhopsrv${id}-ike`]);
 
   // Stand-in for keyhop's client interface (contract A): a JSON file, and a log of calls.
   const store = `${dir}keyhop-store.json`;
@@ -154,14 +162,14 @@ if (sub === 'get') {
   const configText = JSON.stringify({
     defaults: { idleMinutes: 5, connectTimeoutSeconds: 45 },
     profiles: {
-      'e2e-ovpn': { type: 'openvpn', config: 'ovpn/client.ovpn', username: { env: 'E2E_OVPN_USER' }, password: { file: 'ovpn-pass.txt' } },
-      'e2e-ike': { type: 'ipsec', server: ikeIp, auth: 'psk', username: { env: 'E2E_IKE_ID' }, psk: { command: ['printf', 'e2e-psk-value'] }, remoteId: 'server.e2e', subnets: ['10.97.1.0/24'], idleMinutes: 1 },
+      [OVPN]: { type: 'openvpn', config: 'ovpn/client.ovpn', username: { env: 'E2E_OVPN_USER' }, password: { file: 'ovpn-pass.txt' } },
+      [IKE]: { type: 'ipsec', server: ikeIp, auth: 'psk', username: { env: 'E2E_IKE_ID' }, psk: { command: ['printf', 'e2e-psk-value'] }, remoteId: 'server.e2e', subnets: ['10.97.1.0/24'], idleMinutes: 1 },
     },
   });
   const configFile = `${dir}config.json`;
   writeFileSync(configFile, configText);
   const keyhop = createKeyhop();
-  await saveProfile(keyhop, { name: 'e2e-wg', file: `${dir}wg.conf`, allowHosts: ['10.99.0.0/24'] }, configFile);
+  await saveProfile(keyhop, { name: WG, file: `${dir}wg.conf`, allowHosts: ['10.99.0.0/24'] }, configFile);
   const config = loadConfig(configFile);
   const env = { ...process.env, E2E_OVPN_USER: 'e2e-user', E2E_IKE_ID: 'client.e2e' };
   const tunnels = new Tunnels({ docker, keyhop, loadConfig: () => loadConfig(configFile), resolver: (c, v) => createResolver(c.dir, env, v), ensureImage: async () => image });
@@ -183,21 +191,21 @@ if (sub === 'get') {
     const r = await docker(['run', '--rm', '--entrypoint', 'curl', image, '-sS', '--max-time', '3', 'http://10.99.0.1:8080/hello']);
     if (r.code === 0) throw new Error('reachable without tunnel: test is invalid');
   });
-  await check('wireguard: http_request auto-connects', () => expectBody('e2e-wg', 'http://10.99.0.1:8080/hello', 'hello over wireguard'));
+  await check('wireguard: http_request auto-connects', () => expectBody(WG, 'http://10.99.0.1:8080/hello', 'hello over wireguard'));
   await check('wireguard: DNS line applied in container', async () => {
-    const resolv = await sh(['exec', 'vpnhop-e2e-wg', 'cat', '/etc/resolv.conf']);
+    const resolv = await sh(['exec', `vpnhop-${WG}`, 'cat', '/etc/resolv.conf']);
     if (!/nameserver 10\.99\.0\.1/.test(resolv) || !/search e2e\.internal/.test(resolv)) throw new Error(resolv);
   });
   await check('wireguard: allowHosts blocks other hosts', async () => {
     try {
-      await expectBody('e2e-wg', 'http://example.com/', '');
+      await expectBody(WG, 'http://example.com/', '');
     } catch (e) {
       if (/allowHosts/.test((e as Error).message)) return;
       throw e;
     }
     throw new Error('request was allowed');
   });
-  const get = (url: string) => tunnels.request({ profile: 'e2e-wg', url, method: 'GET', headers: {}, timeoutSeconds: 10, followRedirects: true, insecure: false, maxBodyBytes: 4096 });
+  const get = (url: string) => tunnels.request({ profile: WG, url, method: 'GET', headers: {}, timeoutSeconds: 10, followRedirects: true, insecure: false, maxBodyBytes: 4096 });
   await check('redirects: allowed hop is followed', async () => {
     const r = await get('http://10.99.0.1:8080/cgi-bin/go?http://10.99.0.1:8080/hello');
     if (r.status !== 200 || r.body.trim() !== 'hello over wireguard') throw new Error(`${r.status} ${r.body}`);
@@ -215,56 +223,56 @@ if (sub === 'get') {
     const r = await get('http://10.99.0.1:8080\\@1.1.1.1/hello');
     if (!r.url.startsWith('http://10.99.0.1:8080/')) throw new Error(r.url);
   });
-  await check('openvpn: certs as files + user/pass', () => expectBody('e2e-ovpn', 'http://10.98.0.1:8080/hello', 'hello over openvpn'));
+  await check('openvpn: certs as files + user/pass', () => expectBody(OVPN, 'http://10.98.0.1:8080/hello', 'hello over openvpn'));
   await check('openvpn: pushed DNS applied', async () => {
-    const resolv = await sh(['exec', 'vpnhop-e2e-ovpn', 'cat', '/etc/resolv.conf']);
+    const resolv = await sh(['exec', `vpnhop-${OVPN}`, 'cat', '/etc/resolv.conf']);
     if (!/nameserver 10\.98\.0\.1/.test(resolv) || !/search e2e\.internal/.test(resolv)) throw new Error(resolv);
   });
   await check('openvpn: logs redact the password', async () => {
-    const [s] = await tunnels.status('e2e-ovpn', { logs: true });
+    const [s] = await tunnels.status(OVPN, { logs: true });
     if (!s?.logs || s.state !== 'connected') throw new Error(JSON.stringify(s));
     if (s.logs.includes('e2e pass!')) throw new Error('password in logs');
   });
   await check('openvpn: wrong password fails with log', async () => {
     writeFileSync(`${dir}ovpn-pass.txt`, 'wrong\n');
-    await tunnels.disconnect('e2e-ovpn');
-    const fast = { ...config, profiles: { ...config.profiles, 'e2e-ovpn': { ...config.profiles['e2e-ovpn']!, connectTimeoutSeconds: 15 } } };
+    await tunnels.disconnect(OVPN);
+    const fast = { ...config, profiles: { ...config.profiles, [OVPN]: { ...config.profiles[OVPN]!, connectTimeoutSeconds: 15 } } };
     const t = new Tunnels({ docker, keyhop, loadConfig: () => fast, resolver: (c, v) => createResolver(c.dir, env, v), ensureImage: async () => image });
     try {
-      await t.connect('e2e-ovpn');
+      await t.connect(OVPN);
     } catch (e) {
       if ((e as Error).message.includes('wrong')) throw new Error('password leaked in error');
       return 'rejected as expected';
     } finally {
       writeFileSync(`${dir}ovpn-pass.txt`, 'e2e pass!\n');
-      await t.disconnect('e2e-ovpn');
+      await t.disconnect(OVPN);
     }
     throw new Error('connected with wrong password');
   });
-  await check('ipsec: IKEv2 PSK', () => expectBody('e2e-ike', 'http://10.97.1.1:8080/hello', 'hello over ipsec'));
+  await check('ipsec: IKEv2 PSK', () => expectBody(IKE, 'http://10.97.1.1:8080/hello', 'hello over ipsec'));
   await check('reuse: second connect is the same container', async () => {
-    const before = await sh(['inspect', '-f', '{{.Id}}', 'vpnhop-e2e-wg']);
-    await tunnels.connect('e2e-wg');
-    if ((await sh(['inspect', '-f', '{{.Id}}', 'vpnhop-e2e-wg'])) !== before) throw new Error('container was recreated');
+    const before = await sh(['inspect', '-f', '{{.Id}}', `vpnhop-${WG}`]);
+    await tunnels.connect(WG);
+    if ((await sh(['inspect', '-f', '{{.Id}}', `vpnhop-${WG}`])) !== before) throw new Error('container was recreated');
   });
   await check('keyhop: saved profile stores no secret in config.json', async () => {
     const text = readFileSync(configFile, 'utf8');
-    if (text.includes(ck) || !/"keyhop": "VPNHOP_E2E_WG_CONFIG"/.test(text)) throw new Error(text);
+    if (text.includes(ck) || !text.includes(`"keyhop": "${keyhopName(WG, 'CONFIG')}"`)) throw new Error(text);
   });
   await check('keyhop: one Touch ID (get) for the first connect, none for reuse', async () => {
     const before = keyhopCalls();
-    await tunnels.connect('e2e-wg');
+    await tunnels.connect(WG);
     const t2 = new Tunnels({ docker, keyhop, loadConfig: () => loadConfig(configFile), resolver: (c, v) => createResolver(c.dir, env, v), ensureImage: async () => image });
-    await t2.connect('e2e-wg'); // another process sharing the running tunnel
+    await t2.connect(WG); // another process sharing the running tunnel
     if (before !== 1 || keyhopCalls() !== 1) throw new Error(`keyhop get calls: ${before} then ${keyhopCalls()}`);
   });
   await check('proxy: vpnhop proxy --json gives a SOCKS5 proxy into the tunnel', async () => {
-    const out = execFileSync(process.execPath, [fileURLToPath(new URL('../src/index.ts', import.meta.url)), 'proxy', 'e2e-wg', '--json'], {
+    const out = execFileSync(process.execPath, [fileURLToPath(new URL('../src/index.ts', import.meta.url)), 'proxy', WG, '--json'], {
       env: { ...process.env, VPNHOP_CONFIG: configFile },
       encoding: 'utf8',
     });
     const info = JSON.parse(out) as { host: string; port: number; expiresAt: string; profile: string };
-    if (info.host !== '127.0.0.1' || !info.port || info.profile !== 'e2e-wg' || !(Date.parse(info.expiresAt) > Date.now())) throw new Error(out);
+    if (info.host !== '127.0.0.1' || !info.port || info.profile !== WG || !(Date.parse(info.expiresAt) > Date.now())) throw new Error(out);
     // --noproxy '': a NO_PROXY in the environment (often 10.0.0.0/8) would skip the proxy.
     const body = execFileSync('curl', ['-sS', '--noproxy', '', '--max-time', '10', '--socks5-hostname', `127.0.0.1:${info.port}`, 'http://10.99.0.1:8080/hello'], { encoding: 'utf8' });
     if (body.trim() !== 'hello over wireguard') throw new Error(body);
@@ -276,23 +284,23 @@ if (sub === 'get') {
         env: { ...process.env, VPNHOP_CONFIG: configFile, XDG_STATE_HOME: `${dir}state`, XDG_DATA_HOME: `${dir}data` },
         encoding: 'utf8',
       });
-    const info = JSON.parse(cli(['expose', 'e2e-wg', '--port', '18080', '--json'])) as { port: number };
-    if (info.port !== 18080) throw new Error(JSON.stringify(info));
+    const info = JSON.parse(cli(['expose', WG, '--port', String(EXPOSE_PORT), '--json'])) as { port: number };
+    if (info.port !== EXPOSE_PORT) throw new Error(JSON.stringify(info));
     for (const proxy of ['--socks5-hostname', '--proxy']) {
-      const url = proxy === '--proxy' ? 'http://127.0.0.1:18080' : '127.0.0.1:18080';
+      const url = proxy === '--proxy' ? `http://127.0.0.1:${EXPOSE_PORT}` : `127.0.0.1:${EXPOSE_PORT}`;
       const body = execFileSync('curl', ['-sS', '--noproxy', '', '--max-time', '10', proxy, url, 'http://10.99.0.1:8080/hello'], { encoding: 'utf8' });
       if (body.trim() !== 'hello over wireguard') throw new Error(`${proxy}: ${body}`);
     }
-    const viaOpen = cli(['open', 'curl', '--vpn', 'e2e-wg', '--', '-sS', '--max-time', '10', 'http://10.99.0.1:8080/hello']);
+    const viaOpen = cli(['open', 'curl', '--vpn', WG, '--', '-sS', '--max-time', '10', 'http://10.99.0.1:8080/hello']);
     if (viaOpen.trim() !== 'hello over wireguard') throw new Error(`open: ${viaOpen}`);
-    cli(['stop', 'e2e-wg', '--yes']);
+    cli(['stop', WG, '--yes']);
     if (JSON.parse(cli(['exposed', '--json'])).length) throw new Error('still exposed after stop');
     return 'SOCKS5, HTTP proxy and open';
   });
   await check('lease: an idle tunnel stops itself (idleMinutes 1)', async () => {
     for (let i = 0; i < 120; i++) {
-      const r = await docker(['inspect', '-f', '{{.State.Running}}', 'vpnhop-e2e-ike']);
-      if (r.code !== 0) throw new Error('no vpnhop-e2e-ike container: the ipsec tunnel never started');
+      const r = await docker(['inspect', '-f', '{{.State.Running}}', `vpnhop-${IKE}`]);
+      if (r.code !== 0) throw new Error(`no vpnhop-${IKE} container: the ipsec tunnel never started`);
       if (r.stdout.toString().trim() === 'false') return `stopped after ≈${i}s more`;
       await new Promise((res) => setTimeout(res, 1000));
     }
@@ -307,9 +315,9 @@ if (sub === 'get') {
     clearInterval(keepAlive);
   }
   await check('disconnect removes containers', async () => {
-    for (const p of ['e2e-wg', 'e2e-ovpn', 'e2e-ike']) await tunnels.disconnect(p);
+    for (const p of [WG, OVPN, IKE]) await tunnels.disconnect(p);
     const left = await sh(['ps', '-a', '--filter', 'label=vpnhop.profile', '--format', '{{.Names}}']);
-    if (/vpnhop-e2e-(wg|ovpn|ike)$/m.test(left)) throw new Error(left);
+    if ([WG, OVPN, IKE].some((p) => left.split('\n').includes(`vpnhop-${p}`))) throw new Error(left);
   });
 
   for (const [label, ok, detail] of results) console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? `  — ${detail}` : ''}`);
@@ -319,7 +327,7 @@ if (sub === 'get') {
 try {
   await main();
 } finally {
-  for (const p of ['e2e-wg', 'e2e-ovpn', 'e2e-ike']) await docker(['rm', '-f', `vpnhop-${p}`]);
+  for (const p of [WG, OVPN, IKE]) await docker(['rm', '-f', `vpnhop-${p}`]);
   await docker(['rm', '-f', ...servers]);
   rmSync(dir, { recursive: true, force: true });
 }

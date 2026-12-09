@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- Fix doubled key presses in menus and getcwd noise on update (#12)
+
 ## 0.4.0
 
 - **Browser mode.** `vpnhop expose` serves a tunnel on one fixed local port (`127.0.0.1:1080`, SOCKS5 and HTTP proxy), and `vpnhop open <app>` launches a browser or CLI through it. Hosts in `allowHosts` go through the VPN and the rest go direct, or are refused with `--all`.

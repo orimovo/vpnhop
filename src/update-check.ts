@@ -139,7 +139,9 @@ export async function runUpdate(tag: string, location: InstallLocation, env = pr
     // A local checkout would replace the release with whatever is on disk.
     delete childEnv.VPNHOP_SOURCE_DIR;
     const code = await new Promise<number | null>((resolve, reject) => {
-      const child = spawn(script.command, script.args(file, tag), { env: childEnv, stdio: 'inherit' });
+      // Not in our own folder: the launcher starts there, and the installer replaces it, which
+      // leaves every later step of the installer in a deleted working directory.
+      const child = spawn(script.command, script.args(file, tag), { cwd: directory, env: childEnv, stdio: 'inherit' });
       child.once('error', reject);
       child.once('close', resolve);
     });

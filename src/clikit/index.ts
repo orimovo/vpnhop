@@ -343,6 +343,9 @@ export class Screen {
     const p = this.p;
     this.#stdin.off('data', this.#data);
     this.#stdin.setRawMode?.(false);
+    // Stop reading too: a flowing stdin with no listener still takes keys from the terminal
+    // and drops them, so the command would only get every other key press.
+    this.#stdin.pause();
     p.out.write('\x1b[H\x1b[2J' + header.join('\n') + '\n\n' + muted(p, `  $ ${label}`) + '\n\n\x1b[?25h');
     return new Promise((resolve) => {
       const child = spawn(argv[0]!, argv.slice(1), { stdio: 'inherit', env: { ...process.env, ORIMOVO_IN_SCREEN: '1', ...env } });

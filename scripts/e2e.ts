@@ -102,7 +102,8 @@ EOF
 
   // --- IPsec IKEv2 PSK ----------------------------------------------------------
   await server('ike', image, `
-    ip link add dummy0 type dummy && ip addr add 10.97.1.1/32 dev dummy0 && ip link set dummy0 up
+    # On lo, not a dummy interface: some kernels (CI runners, sandboxes) have no dummy module.
+    ip addr add 10.97.1.1/32 dev lo
     cat > /etc/swanctl/swanctl.conf <<EOF
 connections {
   rw {
@@ -264,7 +265,8 @@ if (sub === 'get') {
     });
     const info = JSON.parse(out) as { host: string; port: number; expiresAt: string; profile: string };
     if (info.host !== '127.0.0.1' || !info.port || info.profile !== 'e2e-wg' || !(Date.parse(info.expiresAt) > Date.now())) throw new Error(out);
-    const body = execFileSync('curl', ['-sS', '--max-time', '10', '--socks5-hostname', `127.0.0.1:${info.port}`, 'http://10.99.0.1:8080/hello'], { encoding: 'utf8' });
+    // --noproxy '': a NO_PROXY in the environment (often 10.0.0.0/8) would skip the proxy.
+    const body = execFileSync('curl', ['-sS', '--noproxy', '', '--max-time', '10', '--socks5-hostname', `127.0.0.1:${info.port}`, 'http://10.99.0.1:8080/hello'], { encoding: 'utf8' });
     if (body.trim() !== 'hello over wireguard') throw new Error(body);
     return `port ${info.port}`;
   });
@@ -278,7 +280,7 @@ if (sub === 'get') {
     if (info.port !== 18080) throw new Error(JSON.stringify(info));
     for (const proxy of ['--socks5-hostname', '--proxy']) {
       const url = proxy === '--proxy' ? 'http://127.0.0.1:18080' : '127.0.0.1:18080';
-      const body = execFileSync('curl', ['-sS', '--max-time', '10', proxy, url, 'http://10.99.0.1:8080/hello'], { encoding: 'utf8' });
+      const body = execFileSync('curl', ['-sS', '--noproxy', '', '--max-time', '10', proxy, url, 'http://10.99.0.1:8080/hello'], { encoding: 'utf8' });
       if (body.trim() !== 'hello over wireguard') throw new Error(`${proxy}: ${body}`);
     }
     const viaOpen = cli(['open', 'curl', '--vpn', 'e2e-wg', '--', '-sS', '--max-time', '10', 'http://10.99.0.1:8080/hello']);
@@ -290,6 +292,7 @@ if (sub === 'get') {
   await check('lease: an idle tunnel stops itself (idleMinutes 1)', async () => {
     for (let i = 0; i < 120; i++) {
       const r = await docker(['inspect', '-f', '{{.State.Running}}', 'vpnhop-e2e-ike']);
+      if (r.code !== 0) throw new Error('no vpnhop-e2e-ike container: the ipsec tunnel never started');
       if (r.stdout.toString().trim() === 'false') return `stopped after ≈${i}s more`;
       await new Promise((res) => setTimeout(res, 1000));
     }

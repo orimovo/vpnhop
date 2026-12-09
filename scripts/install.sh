@@ -74,6 +74,12 @@ main() {
   mkdir -p "$install_dir" "$bin_dir"
   install_dir="$(cd "$install_dir" && pwd)"
   bin_dir="$(cd "$bin_dir" && pwd)"
+  if [[ -n "${VPNHOP_SOURCE_DIR:-}" ]]; then
+    VPNHOP_SOURCE_DIR="$(cd "$VPNHOP_SOURCE_DIR" && pwd)" || { printf 'VPNHOP_SOURCE_DIR not found.\n' >&2; return 1; }
+  fi
+  # Work from $HOME: `vpnhop update` may start us inside the app folder this replaces, and
+  # every command after the swap would then warn that its working directory is gone.
+  cd -- "$HOME"
 
   step 'Node.js runtime'
   local node_bin
@@ -193,8 +199,11 @@ main() {
   "$bin_dir/vpnhop" refresh 2>&1 | sed 's/^/    /' || true
 
   printf '\n✓ vpnhop installed: %s/vpnhop\n' "$bin_dir"
-  [[ "$register_claude" == true ]] ||
+  # Only a first install needs the hint: an update keeps an existing Claude Code entry.
+  if [[ "$register_claude" != true ]] &&
+    ! { command -v claude >/dev/null 2>&1 && claude mcp get vpnhop >/dev/null 2>&1; }; then
     printf '  Register it with: claude mcp add --transport stdio --scope user vpnhop -- %s/vpnhop\n' "$bin_dir"
+  fi
   case ":$PATH:" in
     *":$bin_dir:"*) ;;
     *) printf '  For terminal use, add this to your shell profile:\n    export PATH="%s:$PATH"\n' "$bin_dir" ;;

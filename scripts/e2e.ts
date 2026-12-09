@@ -268,6 +268,25 @@ if (sub === 'get') {
     if (body.trim() !== 'hello over wireguard') throw new Error(body);
     return `port ${info.port}`;
   });
+  await check('browser mode: expose serves the tunnel on a fixed port, open runs a CLI through it, stop closes it', async () => {
+    const cli = (args: string[]) =>
+      execFileSync(process.execPath, [fileURLToPath(new URL('../src/index.ts', import.meta.url)), ...args], {
+        env: { ...process.env, VPNHOP_CONFIG: configFile, XDG_STATE_HOME: `${dir}state`, XDG_DATA_HOME: `${dir}data` },
+        encoding: 'utf8',
+      });
+    const info = JSON.parse(cli(['expose', 'e2e-wg', '--port', '18080', '--json'])) as { port: number };
+    if (info.port !== 18080) throw new Error(JSON.stringify(info));
+    for (const proxy of ['--socks5-hostname', '--proxy']) {
+      const url = proxy === '--proxy' ? 'http://127.0.0.1:18080' : '127.0.0.1:18080';
+      const body = execFileSync('curl', ['-sS', '--max-time', '10', proxy, url, 'http://10.99.0.1:8080/hello'], { encoding: 'utf8' });
+      if (body.trim() !== 'hello over wireguard') throw new Error(`${proxy}: ${body}`);
+    }
+    const viaOpen = cli(['open', 'curl', '--vpn', 'e2e-wg', '--', '-sS', '--max-time', '10', 'http://10.99.0.1:8080/hello']);
+    if (viaOpen.trim() !== 'hello over wireguard') throw new Error(`open: ${viaOpen}`);
+    cli(['stop', 'e2e-wg', '--yes']);
+    if (JSON.parse(cli(['exposed', '--json'])).length) throw new Error('still exposed after stop');
+    return 'SOCKS5, HTTP proxy and open';
+  });
   await check('lease: an idle tunnel stops itself (idleMinutes 1)', async () => {
     for (let i = 0; i < 120; i++) {
       const r = await docker(['inspect', '-f', '{{.State.Running}}', 'vpnhop-e2e-ike']);

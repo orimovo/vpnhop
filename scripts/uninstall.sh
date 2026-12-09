@@ -38,7 +38,8 @@ main() {
   step 'Running servers'
   # SIGTERM runs each server's shutdown, which removes the tunnels it owns.
   local entry="$install_dir/app/src/index.ts" pids
-  pids="$(ps -axo pid=,command= | awk -v e="$entry" 'index($0, e) && $0 ~ /index\.ts( serve)?[[:space:]]*$/ {print $1}')"
+  # Browser mode relays (`index.ts __relay ...`) close their port and state file on SIGTERM.
+  pids="$(ps -axo pid=,command= | awk -v e="$entry" 'index($0, e) && ($0 ~ /index\.ts( serve)?[[:space:]]*$/ || $0 ~ /index\.ts __relay /) {print $1}')"
   if [[ -n "$pids" ]]; then
     # shellcheck disable=SC2086
     kill -TERM $pids 2>/dev/null || true

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Browser mode.** `vpnhop expose` serves a tunnel on one fixed local port (`127.0.0.1:1080`, SOCKS5 and HTTP proxy), and `vpnhop open <app>` launches a browser or CLI through it. Hosts in `allowHosts` go through the VPN and the rest go direct, or are refused with `--all`.
+  - The port closes itself when idle, when the apps it opened have quit, or at a `--for` time limit. `vpnhop stop` closes it by hand.
+  - `vpnhop switch vpn <name>` changes the VPN behind the port without restarting apps; `switch app` sets the default app.
+  - Built-in adapters for Chrome-family browsers, Firefox, any CLI that reads proxy variables, and ssh. Your own adapters are JSON files in `adapters/` beside `config.json` (`vpnhop adapters new`).
+  - Sleep and network changes reconnect the tunnel behind the port (`browserMode.onSleep: "stop"` closes it instead). `vpnhop exposed` shows which processes use the port.
+  - MCP tools `expose`, `exposed`, `stop_exposing` and `open_app` (browsers only).
+- **No Docker for browser mode.** WireGuard and OpenConnect profiles with `"runtime": "userspace"` run wireproxy, or openconnect with ocproxy, on your machine without admin rights.
+- **Windows.** `scripts/install.ps1` and `uninstall.ps1`, Windows paths for state, apps and browsers, and `vpnhop update` runs the PowerShell installer.
+- **CLI standard.** `vpnhop` on a terminal opens a full-screen menu, with the vpnhop logo and its own product colours; `status` and `list` read better on a terminal. Piped output, and `vpnhop` started by Claude, are unchanged.
+
 ## 0.3.2
 
 - Installs, update checks and links point at the repository's new home, `orimovo/vpnhop`. Nothing changes in how vpnhop works.

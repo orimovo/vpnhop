@@ -8,7 +8,7 @@ import { redactor } from './redact.ts';
 import type { HttpRequest, HttpResponse } from './request.ts';
 import { curlArgs, parseCurl, targetUrl } from './request.ts';
 import type { SecretResolver } from './secrets.ts';
-import { stage } from './stage.ts';
+import { stage, type Staged } from './stage.ts';
 import { tar } from './tar.ts';
 
 export type TunnelState = 'connected' | 'connecting' | 'stopped' | 'exited';
@@ -100,10 +100,25 @@ export class Tunnels {
     return work;
   }
 
+  /** Fetches a profile's secrets (one Touch ID for keyhop refs) and stages its files, for a runtime outside Docker. */
+  async stageFor(name: string): Promise<{ config: Config; profile: Profile; staged: Staged }> {
+    const config = this.#deps.loadConfig();
+    const profile = getProfile(config, name);
+    const wanted = keyhopRefs(profile).filter((n) => !this.#secrets.has(n));
+    if (wanted.length)
+      for (const [k, v] of Object.entries(await this.#deps.keyhop.get(wanted, `Connect VPN profile "${name}"`))) this.#secrets.set(k, v);
+    const staged = await stage(profile, config.dir, this.#deps.resolver(config, Object.fromEntries(this.#secrets)), {
+      requireSelfContained: this.#deps.requireSelfContained,
+    });
+    return { config, profile, staged };
+  }
+
   async #connect(name: string): Promise<TunnelStatus> {
     const { docker } = this.#deps;
     const config = this.#deps.loadConfig();
     const profile = getProfile(config, name);
+    if ('runtime' in profile && profile.runtime === 'userspace')
+      throw new Error(`Profile "${name}" runs in userspace (no Docker), which serves browser mode only: vpnhop expose ${name}`);
     const container = containerName(name);
     const image = await this.#deps.ensureImage();
     const hash = profileHash(profile, image);

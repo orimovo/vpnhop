@@ -1,5 +1,10 @@
 {
   "defaults": { "idleMinutes": 30, "connectTimeoutSeconds": 60 },
+  "browserMode": { "port": 1080, "defaultVpn": "aws", "defaultApp": "work-chrome", "route": "split", "idleMinutes": 30 },
+  "apps": {
+    "work-chrome": { "adapter": "chromium", "vpn": "aws", "description": "Chrome for internal sites" },
+    "kube": { "adapter": "env", "vpn": "corp", "command": ["kubectl", "--context", "prod"] }
+  },
   "profiles": {
     "aws": {
       "type": "openvpn",

@@ -1,0 +1,38 @@
+name: Cut release
+
+# Run it from the Actions tab, no inputs needed, to release the latest main: it picks the next version from what merged
+# since the last tag and opens a "Release vX.Y.Z" pull request bumping package.json, package-lock.json,
+# src/version.ts and CHANGELOG.md. When that merges, this tags the new version and publishes the GitHub release,
+# which installed copies' update check reads.
+on:
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Only show what would be released
+        type: boolean
+        default: false
+  # A merged release pull request changes the version: this tags and releases it.
+  push:
+    branches: [main]
+    paths:
+      - 'package.json'
+
+concurrency:
+  group: cut-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release:
+    uses: orimovo/mergify-config/.github/workflows/release.yml@main
+    with:
+      version-files: |
+        package.json
+        src/version.ts :: ^export const VERSION = '([^']+)';$
+      changelog-file: CHANGELOG.md
+      dry-run: ${{ inputs.dry-run == true }}
+    secrets:
+      token: ${{ secrets.PR_UPDATE_TOKEN }}

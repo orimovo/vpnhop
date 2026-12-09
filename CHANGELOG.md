@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - **Browser mode.** `vpnhop expose` serves a tunnel on one fixed local port (`127.0.0.1:1080`, SOCKS5 and HTTP proxy), and `vpnhop open <app>` launches a browser or CLI through it. Hosts in `allowHosts` go through the VPN and the rest go direct, or are refused with `--all`.
   - The port closes itself when idle, when the apps it opened have quit, or at a `--for` time limit. `vpnhop stop` closes it by hand.

@@ -40,6 +40,23 @@ vpnhop list
 - Other tools reach the VPN through `vpnhop proxy <p>`, a SOCKS5 proxy on `127.0.0.1`. hopsql uses it with `"vpn": {"provider": "vpnhop", "profile": "aws"}`.
 - Client logs come back redacted, and only for tunnels this server started.
 
+## Browser mode
+
+Serve a tunnel on one fixed local port and choose which apps use it, instead of connecting the whole machine. See [docs/browser-mode.md](docs/browser-mode.md).
+
+```bash
+vpnhop expose aws                 # 127.0.0.1:1080, SOCKS5 and HTTP proxy on one port
+vpnhop open chrome                # Chrome with its own profile, through the port
+vpnhop open kubectl -- get pods   # any CLI, with proxy variables set
+vpnhop switch vpn corp            # same port, different VPN
+vpnhop stop
+```
+
+- Hosts in the profile's `allowHosts` go through the tunnel and the rest go direct (`--all` refuses them instead).
+- The port closes itself when idle (30m), when the apps it opened have quit, or at a `--for` time limit.
+- App profiles and adapters are extensible: an adapter is a JSON file in `~/.config/vpnhop/adapters/`. `vpnhop adapters new <name>` starts one.
+- Run `vpnhop` on its own in a terminal for the menu.
+
 ## Tools
 
 | Tool | Does |
@@ -100,13 +117,19 @@ Your config is kept. Add `-s -- --purge` to delete `~/.config/vpnhop` as well.
 
 | Command | Does |
 |---|---|
-| `vpnhop` / `vpnhop serve` | MCP server on stdio |
+| `vpnhop` | Menu on a terminal; MCP server on stdio when Claude starts it |
+| `vpnhop serve` | MCP server on stdio |
+| `vpnhop expose [vpn]` / `stop` / `exposed` | Browser mode: serve a tunnel on `127.0.0.1:1080`, close it, list what is exposed. `--port`, `--for 2h`, `--all`, `--keep`, `--json` |
+| `vpnhop open [app] [-- args]` | Launch an app or command through the port, exposing first if needed. `--vpn`, `--dry-run` |
+| `vpnhop switch [vpn\|app] [name]` | Change the VPN behind the port, or the app `open` starts by default |
+| `vpnhop apps [add\|remove]` / `adapters [new\|show]` | App profiles and your own adapters |
+| `vpnhop about` / `version` | About this install; `version` piped prints `vpnhop <version>` |
 | `vpnhop update` | Checks GitHub for a newer release and reruns the installer for it. `--check` only reports, `--yes` skips the prompt, `--json` for scripts |
 | `vpnhop refresh` | Closes and restarts dangling instances (details below). macOS and Linux |
 | `vpnhop add` / `import` / `remove` / `list [--json]` | Manage saved profiles (see above) |
 | `vpnhop proxy <p> [--json]` | SOCKS5 proxy into the tunnel for other tools; extends the lease |
 | `vpnhop keyhop-register` | Register this install with keyhop again (the installer does this) |
-| `vpnhop status` | Every profile and its tunnel state |
+| `vpnhop status` | Every profile and its tunnel state, plus what is exposed. Piped or with `--json`, the same JSON as before |
 | `vpnhop connect <p>` / `disconnect <p>` | Bring a tunnel up or down |
 | `vpnhop get <p> <url>` | GET a URL through a tunnel |
 | `vpnhop build` | Rebuild the runtime image |
@@ -130,6 +153,8 @@ What `vpnhop refresh` does:
 | `idleMinutes`, `connectTimeoutSeconds` | all | Also settable under `defaults` |
 | secrets | all | `{ "keyhop": "NAME" }` (what `vpnhop add` writes), `{ "env": "X" }`, `{ "file": "path" }`, `{ "command": ["op","read","op://…"] }`. Literal values are rejected |
 | `config` | openvpn, wireguard | A file path, or `{ "keyhop": "NAME" }` holding the whole file |
+| `browserMode` | top level | `port`, `defaultVpn`, `defaultApp`, `route` (`split`/`all`), `idleMinutes`, `stopWhenAppsClose` |
+| `apps` | top level | App profiles: `adapter`, `vpn`, `command`, `vars`, `isolated`, `description` |
 
 ⚠️ For OpenVPN, external `ca`/`cert`/`key`/`tls-*` files are copied in, and host hook scripts (`up`, `down`, …) are dropped.
 
@@ -138,7 +163,7 @@ What `vpnhop refresh` does:
 - SAML / browser SSO VPNs (AWS Client VPN federated auth, Okta-fronted GlobalProtect) need a human in a browser, so they can't run headless.
 - L2TP, PPTP and SSTP are not supported.
 - Claude gets HTTP(S) only. Raw TCP goes through `vpnhop proxy`.
-- ⚠️ Any local process can use a tunnel's SOCKS port while it is up.
+- ⚠️ Any local process can use a tunnel's SOCKS port, or the browser mode port, while it is up.
 - ⚠️ Anything that can run `docker exec` can read a running tunnel's staged secrets. That includes Claude's shell.
 
 ## Develop

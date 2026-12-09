@@ -100,10 +100,38 @@ export type VpnType = Profile['type'];
 
 export const PROFILE_NAME = /^[a-z0-9][a-z0-9_-]{0,40}$/;
 
+/** Browser mode: how `vpnhop expose` serves a tunnel on a fixed local port. */
+export const BrowserMode = z
+  .object({
+    port: z.number().int().min(1024).max(65535).optional().describe('Local port for expose. Default 1080.'),
+    defaultVpn: z.string().regex(PROFILE_NAME).optional().describe('VPN profile expose uses when none is named.'),
+    defaultApp: z.string().regex(PROFILE_NAME).optional().describe('App profile open uses when none is named.'),
+    route: z.enum(['split', 'all']).optional().describe('split: only allowHosts through the VPN, the rest direct. all: everything through the VPN.'),
+    idleMinutes: z.number().int().min(1).max(24 * 60).optional().describe('Stop exposing after this long with no connection. Default 30.'),
+    stopWhenAppsClose: z.boolean().optional().describe('Stop exposing once every app vpnhop open started has quit. Default true.'),
+  })
+  .strict();
+export type BrowserMode = z.infer<typeof BrowserMode>;
+
+/** An app profile: which adapter launches it, through which VPN, with what values. */
+export const AppProfile = z
+  .object({
+    adapter: z.string().regex(PROFILE_NAME).describe('Built-in (chromium, firefox, env, ssh) or a file in adapters/.'),
+    vpn: z.string().regex(PROFILE_NAME).optional(),
+    description: z.string().optional(),
+    command: z.array(z.string().min(1)).min(1).optional().describe('Program and args; overrides the adapter\'s command.'),
+    vars: z.record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9]*$/), z.string()).optional().describe('Values for the adapter\'s {placeholders}, e.g. { "app": "Brave Browser" }.'),
+    isolated: z.boolean().optional().describe('Own profile folder per app profile (browsers). Default true.'),
+  })
+  .strict();
+export type AppProfile = z.infer<typeof AppProfile>;
+
 export const ConfigFile = z
   .object({
     defaults: z.object({ idleMinutes: common.idleMinutes, connectTimeoutSeconds: common.connectTimeoutSeconds }).optional(),
     profiles: z.record(z.string().regex(PROFILE_NAME, 'lowercase letters, digits, - and _'), Profile),
+    browserMode: BrowserMode.optional(),
+    apps: z.record(z.string().regex(PROFILE_NAME, 'lowercase letters, digits, - and _'), AppProfile).optional(),
   })
   .strict()
   .superRefine((c, ctx) => {
@@ -117,7 +145,15 @@ export const ConfigFile = z
     }
   });
 
-export type Config = { path: string; dir: string; profiles: Record<string, Profile>; idleMinutes: number; connectTimeoutSeconds: number };
+export type Config = {
+  path: string;
+  dir: string;
+  profiles: Record<string, Profile>;
+  idleMinutes: number;
+  connectTimeoutSeconds: number;
+  browserMode: BrowserMode;
+  apps: Record<string, AppProfile>;
+};
 
 export function configPath(env: NodeJS.ProcessEnv = process.env): string {
   return env.VPNHOP_CONFIG ?? join(homedir(), '.config', 'vpnhop', 'config.json');
@@ -144,6 +180,8 @@ export function parseConfig(text: string, path: string): Config {
     profiles: parsed.data.profiles,
     idleMinutes: parsed.data.defaults?.idleMinutes ?? 30,
     connectTimeoutSeconds: parsed.data.defaults?.connectTimeoutSeconds ?? 60,
+    browserMode: parsed.data.browserMode ?? {},
+    apps: parsed.data.apps ?? {},
   };
 }
 

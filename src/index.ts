@@ -12,6 +12,9 @@ import { openVpnConnectProfiles, planAdd, removeProfile, saveProfile, slug, type
 import { ask } from './prompt.ts';
 import { refresh, runRefresh } from './refresh.ts';
 import { createResolver } from './secrets.ts';
+import { adapters, aboutCmd, apps, Cancelled, type Ctx, expose, exposed, menu, open, pipe, statusView, stop, switchCmd, UsageError } from './browser.ts';
+import * as ui from './clikit/index.ts';
+import { runRelay } from './exposure.ts';
 import { createServer } from './server.ts';
 import { readSessionCall, runSessionRequest } from './session.ts';
 import { Tunnels } from './tunnels.ts';
@@ -32,8 +35,21 @@ Tunnels:
   vpnhop connect <p> | disconnect <p> | status | get <p> <url>
   vpnhop proxy <p> [--json]      SOCKS5 proxy for other tools (hopsql); extends the lease
 
+Browser mode (one local port; apps opt in):
+  vpnhop expose [vpn] [--port N] [--for 2h] [--all|--split] [--keep] [--json]
+                                 serve a tunnel on 127.0.0.1:1080 (SOCKS5 and HTTP proxy)
+  vpnhop open [app] [--vpn V] [--dry-run] [-- args]
+                                 launch an app or command through it, exposing first if needed
+  vpnhop switch [vpn|app] [name] change the VPN behind the port, or the default app
+  vpnhop stop [vpn|port] [--yes] close the port now
+  vpnhop exposed [--json]        what is exposed, on which port, with which apps
+  vpnhop apps [add|remove]       app profiles, known apps and adapters
+  vpnhop adapters [new|show]     your own adapters: JSON files in adapters/ beside config.json
+  vpnhop about | version         about this install
+
 Maintenance:
-  vpnhop [serve]                 MCP server on stdio
+  vpnhop                         menu on a terminal; MCP server on stdio otherwise
+  vpnhop serve                   MCP server on stdio
   vpnhop refresh                 recycle servers, stop stale/orphaned ones, remove dangling tunnels
   vpnhop update [--check] [--yes] [--json]
   vpnhop keyhop-register         (re)register this install as a keyhop client (Touch ID)
@@ -135,9 +151,36 @@ function keyhopRegister(): void {
 }
 
 async function main(argv: string[]): Promise<void> {
-  const [command = 'serve', ...rest] = argv;
+  const p = ui.detect(argv);
+  const ctx: Ctx = { p, tunnels, loadConfig: () => loadConfig() };
+  // No arguments: the menu for a person at a terminal, the MCP server for Claude (stdin is a pipe).
+  const [command = p.interactive ? 'menu' : 'serve', ...rest] = argv;
   const [a, b] = rest;
   switch (command) {
+    case 'menu':
+      return menu(ctx);
+    case 'expose':
+      return expose(ctx, rest);
+    case 'open':
+      return open(ctx, rest);
+    case 'switch':
+      return switchCmd(ctx, rest);
+    case 'stop':
+      return stop(ctx, rest);
+    case 'exposed':
+      return exposed(ctx, rest);
+    case 'apps':
+      return apps(ctx, rest);
+    case 'adapters':
+      return adapters(ctx, rest);
+    case 'pipe':
+      return pipe(rest);
+    case 'about':
+    case 'version':
+      return aboutCmd(ctx, rest);
+    case '__relay':
+      if (!a) break;
+      return runRelay(JSON.parse(a), tunnels, () => loadConfig());
     case 'keyhop-session-v1': {
       const result = await runSessionRequest(loadConfig(), await readSessionCall(), (config, approved, request) => {
         const sessionTunnels = new Tunnels({
@@ -178,6 +221,12 @@ async function main(argv: string[]): Promise<void> {
       const status = await tunnels.status();
       if (rest.includes('--json'))
         return console.log(JSON.stringify(status.map((s) => ({ name: s.profile, type: s.type, description: s.description, state: s.state }))));
+      if (p.tty) {
+        const w = Math.max(4, ...status.map((s) => s.profile.length)) + 2;
+        for (const s of status)
+          ui.line(p, `${s.state === 'connected' ? ui.mark(p, 'ok') : ui.mark(p, 'item')} ${ui.pad(s.profile, w)}${ui.muted(p, ui.pad(s.type, 13))}${ui.pad(s.state === 'connected' ? 'up' : s.state, 11)}${ui.muted(p, s.description ?? '')}`);
+        return;
+      }
       for (const s of status) console.log(`${s.profile.padEnd(20)} ${s.type.padEnd(12)} ${s.state.padEnd(10)} ${s.description ?? ''}`);
       return;
     }
@@ -191,6 +240,8 @@ async function main(argv: string[]): Promise<void> {
     case 'build':
       return print({ image: await ensureImage(docker, { rebuild: true }) });
     case 'status':
+      // A person gets the readable view; scripts and --json keep the JSON this always printed.
+      if (p.tty && !rest.includes('--json')) return statusView(ctx);
       return print(await tunnels.status());
     case 'connect':
       if (!a) break;
@@ -221,6 +272,11 @@ async function main(argv: string[]): Promise<void> {
 }
 
 main(process.argv.slice(2)).catch((error: Error) => {
-  console.error(error.message);
-  process.exitCode = 1;
+  const p = ui.detect([], process.env, process.stderr);
+  if (error instanceof Cancelled) {
+    process.exitCode = 130;
+    return;
+  }
+  console.error(p.tty ? `  ${ui.mark(p, 'fail')} ${error.message}` : error.message);
+  process.exitCode = error instanceof UsageError ? 2 : 1;
 });

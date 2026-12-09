@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Browser mode.** `vpnhop expose` serves a tunnel on one fixed local port (`127.0.0.1:1080`, SOCKS5 and HTTP proxy), and `vpnhop open <app>` launches a browser or CLI through it. Hosts in `allowHosts` go through the VPN and the rest go direct, or are refused with `--all`.
+  - The port closes itself when idle, when the apps it opened have quit, or at a `--for` time limit. `vpnhop stop` closes it by hand.
+  - `vpnhop switch vpn <name>` changes the VPN behind the port without restarting apps; `switch app` sets the default app.
+  - Built-in adapters for Chrome-family browsers, Firefox, any CLI that reads proxy variables, and ssh. Your own adapters are JSON files in `adapters/` beside `config.json` (`vpnhop adapters new`).
+- **CLI standard.** `vpnhop` on a terminal opens a full-screen menu, with the vpnhop logo and the orimovo colours; `status` and `list` read better on a terminal. Piped output, and `vpnhop` started by Claude, are unchanged.
+
 ## 0.3.2
 
 - Installs, update checks and links point at the repository's new home, `orimovo/vpnhop`. Nothing changes in how vpnhop works.

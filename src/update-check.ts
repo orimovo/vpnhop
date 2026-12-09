@@ -107,19 +107,28 @@ export function installLocation(entry = process.argv[1], env = process.env): Ins
   return { installDir: dirname(app), ...(launcher && isAbsolute(launcher) ? { binDir: dirname(launcher) } : {}) };
 }
 
+/** install.ps1 through PowerShell on Windows, install.sh through bash elsewhere. */
+export function installerFor(platform: NodeJS.Platform): { name: string; command: string; args: (file: string, tag: string) => string[] } {
+  if (platform === 'win32') {
+    return { name: 'install.ps1', command: 'powershell.exe', args: (file, tag) => ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file, '-Ref', tag] };
+  }
+  return { name: 'install.sh', command: 'bash', args: (file, tag) => [file, tag] };
+}
+
 /**
  * Reruns the installer pinned to `tag` against the existing install directory. The installer
  * builds into a staging directory and swaps it in, so a failed update leaves the install
  * untouched. Client registrations are kept.
  */
-export async function runUpdate(tag: string, location: InstallLocation, env = process.env, fetcher: typeof fetch = fetch): Promise<void> {
+export async function runUpdate(tag: string, location: InstallLocation, env = process.env, fetcher: typeof fetch = fetch, platform: NodeJS.Platform = process.platform): Promise<void> {
   if (!TAG_PATTERN.test(tag)) throw new Error('Invalid release tag');
   const repo = updateRepository(env);
-  const response = await fetcher(`https://raw.githubusercontent.com/${repo}/${tag}/scripts/install.sh`, { signal: AbortSignal.timeout(30000) });
+  const script = installerFor(platform);
+  const response = await fetcher(`https://raw.githubusercontent.com/${repo}/${tag}/scripts/${script.name}`, { signal: AbortSignal.timeout(30000) });
   if (!response.ok) throw new Error(`Could not download the ${tag} installer (HTTP ${response.status})`);
   const directory = await mkdtemp(join(tmpdir(), 'vpnhop-update-'));
   try {
-    const file = join(directory, 'install.sh');
+    const file = join(directory, script.name);
     await writeFile(file, await response.text(), { mode: 0o700 });
     const childEnv: NodeJS.ProcessEnv = {
       ...env,
@@ -130,7 +139,7 @@ export async function runUpdate(tag: string, location: InstallLocation, env = pr
     // A local checkout would replace the release with whatever is on disk.
     delete childEnv.VPNHOP_SOURCE_DIR;
     const code = await new Promise<number | null>((resolve, reject) => {
-      const child = spawn('bash', [file, tag], { env: childEnv, stdio: 'inherit' });
+      const child = spawn(script.command, script.args(file, tag), { env: childEnv, stdio: 'inherit' });
       child.once('error', reject);
       child.once('close', resolve);
     });

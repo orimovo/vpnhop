@@ -1,5 +1,7 @@
+// Code synced from orimovo/standards@6d0df0c6132a cli/ts/clikit by cli/sync.sh. DO NOT EDIT.
+
 /**
- * A TypeScript port of the orimovo CLI standard's kit (orimovo/standards cli/go/clikit):
+ * The orimovo CLI standard's TypeScript kit (orimovo/standards cli/ts/clikit), a port of cli/go/clikit:
  * colour tokens, marks, spinners, the half-block logo, the menu header, the about screen,
  * and full-screen menus on the alternate screen. Follows cli/STANDARD.md.
  */
@@ -19,6 +21,17 @@ export const Palette = {
   muted: hex('6b73a3'),
   strong: hex('ffffff'),
 };
+
+/**
+ * Product colours: each tool draws accent (progress, things you can type) and select (the
+ * highlighted row) from its own brand, as listed under "brand" in cli/palette.json.
+ * The status tokens (ok, warn, danger, muted, strong) stay the same across tools.
+ */
+export type Brand = { accent: string; select: string };
+export function useBrand(b: Brand): void {
+  Palette.accent = hex(b.accent);
+  Palette.select = hex(b.select);
+}
 
 export type ColorLevel = 0 | 256 | 16777216;
 
@@ -116,11 +129,15 @@ const logoCache = new Map<string, Grid | null>();
 function loadLogo(name: string, width: number): Grid | null {
   const key = `${name}-${width}`;
   if (!logoCache.has(key)) {
-    try {
-      logoCache.set(key, JSON.parse(readFileSync(new URL(`./logos/${key}.json`, import.meta.url), 'utf8')) as Grid);
-    } catch {
-      logoCache.set(key, null);
+    // ./logos in a synced copy; ../../logos in orimovo/standards itself.
+    let grid: Grid | null = null;
+    for (const dir of ['./logos/', '../../logos/']) {
+      try {
+        grid = JSON.parse(readFileSync(new URL(`${dir}${key}.json`, import.meta.url), 'utf8')) as Grid;
+        break;
+      } catch {}
     }
+    logoCache.set(key, grid);
   }
   return logoCache.get(key)!;
 }

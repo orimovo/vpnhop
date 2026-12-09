@@ -55,6 +55,9 @@ vpnhop stop
 - Hosts in the profile's `allowHosts` go through the tunnel and the rest go direct (`--all` refuses them instead).
 - The port closes itself when idle (30m), when the apps it opened have quit, or at a `--for` time limit.
 - App profiles and adapters are extensible: an adapter is a JSON file in `~/.config/vpnhop/adapters/`. `vpnhop adapters new <name>` starts one.
+- Sleep or a network change reconnects the tunnel and keeps the port (`browserMode.onSleep: "stop"` closes it instead).
+- `vpnhop exposed` shows which processes are using the port.
+- WireGuard and OpenConnect profiles can run without Docker (`"runtime": "userspace"`), for browser mode only.
 - Run `vpnhop` on its own in a terminal for the menu.
 
 ## Tools
@@ -68,6 +71,8 @@ vpnhop stop
 | `save_profile` / `remove_profile` | Save a profile file into keyhop, or delete one (Touch ID) |
 | `status` | State, plus the redacted client log |
 | `refresh` | Same as `vpnhop refresh` |
+| `expose` / `exposed` / `stop_exposing` | Browser mode: serve a tunnel on a local port, list exposures (with the processes using them), close one |
+| `open_app` | Open a browser (GUI adapters only) through the port |
 
 ### Use VPNHop in a Keyhop plan
 
@@ -98,6 +103,14 @@ Options:
 - `VPNHOP_INSTALL_DIR` and `VPNHOP_BIN_DIR` choose other directories.
 
 Start a new Claude session after installing.
+
+**Windows** (PowerShell, no admin rights):
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/orimovo/vpnhop/main/scripts/install.ps1))) -Claude
+```
+
+It installs into `%LOCALAPPDATA%\vpnhop` with a `vpnhop.cmd` launcher in `%LOCALAPPDATA%\Programs\vpnhop`, and offers to add that folder to your PATH. keyhop is macOS only, so keep secrets in `env`, `file` or `command` refs on Windows; without Docker Desktop only userspace profiles work. `scripts/uninstall.ps1` removes it.
 
 ## Uninstall
 
@@ -153,7 +166,8 @@ What `vpnhop refresh` does:
 | `idleMinutes`, `connectTimeoutSeconds` | all | Also settable under `defaults` |
 | secrets | all | `{ "keyhop": "NAME" }` (what `vpnhop add` writes), `{ "env": "X" }`, `{ "file": "path" }`, `{ "command": ["op","read","op://…"] }`. Literal values are rejected |
 | `config` | openvpn, wireguard | A file path, or `{ "keyhop": "NAME" }` holding the whole file |
-| `browserMode` | top level | `port`, `defaultVpn`, `defaultApp`, `route` (`split`/`all`), `idleMinutes`, `stopWhenAppsClose` |
+| `browserMode` | top level | `port`, `defaultVpn`, `defaultApp`, `route` (`split`/`all`), `idleMinutes`, `stopWhenAppsClose`, `onSleep` (`pause`/`stop`) |
+| `runtime` | wireguard, openconnect | `docker` (default) or `userspace`: wireproxy / openconnect + ocproxy on your machine, browser mode only |
 | `apps` | top level | App profiles: `adapter`, `vpn`, `command`, `vars`, `isolated`, `description` |
 
 ⚠️ For OpenVPN, external `ca`/`cert`/`key`/`tls-*` files are copied in, and host hook scripts (`up`, `down`, …) are dropped.

@@ -1,7 +1,7 @@
 /** Browser mode commands: expose, open, switch, stop, apps, adapters, the menu and the human status view. */
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import {
   adaptersDir,
   adapterTemplate,
@@ -23,7 +23,9 @@ import {
   formatDuration,
   listExposures,
   parseDuration,
+  portClients,
   readExposure,
+  removeExposure,
   selfArgv,
   selfShell,
   spawnRelay,
@@ -31,6 +33,7 @@ import {
 } from './exposure.ts';
 import { socksConnect } from './relay.ts';
 import type { Tunnels } from './tunnels.ts';
+import { isUserspace } from './userspace.ts';
 import { VERSION } from './version.ts';
 
 /** Wrong usage: exits 2, as the CLI standard says. */
@@ -126,21 +129,25 @@ async function ensureExposed(ctx: Ctx, vpn: string, o: ExposeOptions): Promise<{
   const existing = listExposures().find((e) => e.vpn === vpn);
   if (existing) return { exposure: existing, created: false };
   const started = Date.now();
-  const sp = ui.spinner(p, `Starting the ${vpn} tunnel (${getProfile(config, vpn).type})`);
-  try {
-    await ctx.tunnels.proxy(vpn);
-  } catch (error) {
-    sp.fail(`The ${vpn} tunnel didn't come up`);
-    throw error;
+  const profile = getProfile(config, vpn);
+  // A userspace profile's VPN client runs inside the relay, so it starts with the port below.
+  if (!isUserspace(profile)) {
+    const sp = ui.spinner(p, `Starting the ${vpn} tunnel (${profile.type})`);
+    try {
+      await ctx.tunnels.proxy(vpn);
+    } catch (error) {
+      sp.fail(`The ${vpn} tunnel didn't come up`);
+      throw error;
+    }
+    sp.done(`${vpn} tunnel up ${ui.muted(p, `in ${((Date.now() - started) / 1000).toFixed(1)}s`)}`);
   }
-  sp.done(`${vpn} tunnel up ${ui.muted(p, `in ${((Date.now() - started) / 1000).toFixed(1)}s`)}`);
   const taken = new Set(listExposures().map((e) => e.port));
   let port = o.port ?? config.browserMode.port ?? DEFAULT_PORT;
   if (taken.has(port)) {
     if (o.explicitPort) throw new UsageError(`Port ${port} already serves ${listExposures().find((e) => e.port === port)!.vpn}. Pick another with --port`);
     while (taken.has(port)) port++;
   }
-  const sp2 = ui.spinner(p, `Opening ${HOST}:${port}`);
+  const sp2 = ui.spinner(p, isUserspace(profile) ? `Starting ${vpn} in userspace (${profile.type === 'wireguard' ? 'wireproxy' : 'openconnect + ocproxy'}) on ${HOST}:${port}` : `Opening ${HOST}:${port}`);
   for (let attempt = 0; ; attempt++) {
     try {
       const exposure = await spawnRelay({
@@ -150,8 +157,9 @@ async function ensureExposed(ctx: Ctx, vpn: string, o: ExposeOptions): Promise<{
         ...(o.forMs ? { until: new Date(Date.now() + o.forMs).toISOString() } : {}),
         idleMinutes: config.browserMode.idleMinutes ?? 30,
         stopWhenAppsClose: o.keep ? false : (config.browserMode.stopWhenAppsClose ?? true),
+        onSleep: config.browserMode.onSleep ?? 'pause',
         startedBy: o.startedBy,
-      });
+      }, process.env, (profile.connectTimeoutSeconds ?? config.connectTimeoutSeconds) + 20);
       sp2.done(`Listening on ${ui.accent(p, `${HOST}:${port}`)} ${ui.muted(p, 'SOCKS5 and HTTP proxy')}`);
       return { exposure, created: true };
     } catch (error) {
@@ -192,6 +200,7 @@ const exposureJson = (e: Exposure) => ({
   idleMinutes: e.idleMinutes,
   stopWhenAppsClose: e.stopWhenAppsClose,
   apps: e.apps.filter((a) => alive(a.pid)).map(({ name, label, pid, gui }) => ({ name, label, pid, gui })),
+  clients: portClients(e.port, e.pid),
 });
 
 export async function expose(ctx: Ctx, args: string[]): Promise<void> {
@@ -231,7 +240,10 @@ function printExposures(ctx: Ctx, all: Exposure[]): void {
     const up = formatDuration(Date.now() - Date.parse(e.startedAt));
     ui.line(p, `${ui.mark(p, 'ok')} ${ui.accent(p, ui.pad(`${HOST}:${e.port}`, 16))}${ui.bold(p, ui.pad(e.vpn, 12))}${ui.pad(e.route, 7)}${ui.muted(p, `up ${up}   ${stopsText(e)}`)}`);
     const apps = e.apps.filter((a) => alive(a.pid));
-    if (apps.length) ui.line(p, `  ${ui.muted(p, 'apps  ')}${apps.map((a) => `${a.label}${ui.muted(p, ` (${a.name})`)}`).join(', ')}`);
+    if (apps.length) ui.line(p, `  ${ui.muted(p, ui.pad('apps', 7))}${apps.map((a) => `${a.label}${ui.muted(p, ` (${a.name})`)}`).join(', ')}`);
+    const clients = portClients(e.port, e.pid);
+    if (clients.length)
+      ui.line(p, `  ${ui.muted(p, ui.pad('using', 7))}${clients.map((c) => `${c.command}${ui.muted(p, ` pid ${c.pid}, ${c.connections} conn`)}`).join(', ')}`);
   }
 }
 
@@ -277,10 +289,13 @@ export async function stop(ctx: Ctx, args: string[]): Promise<void> {
         continue;
       }
     }
-    try {
-      process.kill(e.pid, 'SIGTERM');
-    } catch {}
-    for (let i = 0; i < 30 && readExposure(e.port); i++) await new Promise((r) => setTimeout(r, 100));
+    // Removing the state file stops the relay on its next tick (Windows has no SIGTERM handler); SIGTERM is at once.
+    removeExposure(e.port);
+    if (process.platform !== 'win32')
+      try {
+        process.kill(e.pid, 'SIGTERM');
+      } catch {}
+    for (let i = 0; i < 80 && alive(e.pid); i++) await new Promise((r) => setTimeout(r, 100));
     stopped.push(e.port);
     if (!f.has('--json')) {
       ui.line(p, `${ui.mark(p, 'ok')} Stopped exposing ${ui.bold(p, e.vpn)} on ${HOST}:${e.port}.`);
@@ -335,8 +350,8 @@ export async function open(ctx: Ctx, args: string[]): Promise<void> {
   const { exposure } = await ensureExposed(ctx, vpn, { explicitPort: false, keep: f.has('--keep'), startedBy: 'open' });
   const plan = planLaunch({ app, adapters, vpn, host: HOST, port: exposure.port, passthrough, vpnhopCommand: selfShell() });
   const program = plan.argv[0]!;
-  if (program.includes('/') ? !existsSync(program) : !onPath(program))
-    throw new Error(`${program} isn't installed${program.includes('/') ? ' there' : ' (not on PATH)'}. Set "vars": {"app": "..."} or "command" on the app profile, or fix the adapter.`);
+  if (isAbsolute(program) ? !existsSync(program) : !onPath(program))
+    throw new Error(`${program} isn't installed${isAbsolute(program) ? ' there' : ' (not on PATH)'}. Set "vars": {"app": "..."} or "command" on the app profile, or fix the adapter.`);
   writePlanFiles(plan);
   const label = plan.gui ? (app.profile.vars?.app ?? adapters.get(plan.adapter)!.adapter.vars?.app ?? name) : plan.argv.join(' ');
   const cwd = process.env.VPNHOP_CWD ?? process.cwd();
@@ -344,7 +359,7 @@ export async function open(ctx: Ctx, args: string[]): Promise<void> {
   delete env.ORIMOVO_IN_SCREEN;
 
   if (plan.gui) {
-    const child = spawn(program, plan.argv.slice(1), { cwd, env, detached: true, stdio: 'ignore' });
+    const child = spawn(program, plan.argv.slice(1), { cwd, env, detached: true, stdio: 'ignore', windowsHide: false });
     await new Promise<void>((resolve, reject) => {
       child.once('spawn', resolve);
       child.once('error', reject);
@@ -443,7 +458,8 @@ export async function switchCmd(ctx: Ctx, args: string[]): Promise<void> {
   sp.done(`${name} tunnel up`);
   const from = target.vpn;
   const updated = updateExposure(target.port, (e) => (e.vpn = name))!;
-  process.kill(target.pid, 'SIGHUP');
+  // The relay re-reads its state every few seconds; SIGHUP makes it immediate where signals exist.
+  if (process.platform !== 'win32') process.kill(target.pid, 'SIGHUP');
   if (f.has('--json')) return console.log(JSON.stringify(exposureJson(updated)));
   ui.line(p, `${ui.mark(p, 'ok')} ${ui.accent(p, `${HOST}:${target.port}`)} now goes through ${ui.bold(p, name)}`);
   ui.line(p, `  ${ui.muted(p, `Open connections finish on ${from}; new ones use ${name}. Apps keep their settings.`)}`);

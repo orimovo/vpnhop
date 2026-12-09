@@ -55,6 +55,9 @@ Maintenance:
   vpnhop keyhop-register         (re)register this install as a keyhop client (Touch ID)
   vpnhop build                   rebuild the runtime image`;
 
+// vpnhop's own colours, from its glass icon (orimovo/standards cli/palette.json, brand.vpnhop).
+ui.useBrand({ accent: '#01e3f9', select: '#005bfa' });
+
 const docker = createDocker();
 const keyhop = createKeyhop();
 const tunnels = new Tunnels({

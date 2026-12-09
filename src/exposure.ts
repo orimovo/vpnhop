@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { type Config, getProfile } from './config.ts';
 import { startRelay } from './relay.ts';
 import type { Tunnels } from './tunnels.ts';
+import { isUserspace, startUserspace, type UserspaceTunnel } from './userspace.ts';
 
 /**
  * Browser mode state. Each exposure is one background relay process with a state file
@@ -23,6 +25,8 @@ export type Exposure = {
   until?: string;
   idleMinutes: number;
   stopWhenAppsClose: boolean;
+  /** After sleep or a network change: reconnect and restart the idle clock, or stop. */
+  onSleep?: 'pause' | 'stop';
   startedBy: 'expose' | 'open';
   apps: ExposedApp[];
 };
@@ -31,8 +35,10 @@ export const DEFAULT_PORT = 1080;
 const TICK_MS = 5_000;
 const LEASE_EVERY_MS = 60_000;
 
-export function stateDir(env: NodeJS.ProcessEnv = process.env): string {
-  return join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'vpnhop', 'exposed');
+export function stateDir(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  if (env.XDG_STATE_HOME) return join(env.XDG_STATE_HOME, 'vpnhop', 'exposed');
+  if (platform === 'win32') return join(env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'vpnhop', 'state', 'exposed');
+  return join(homedir(), '.local', 'state', 'vpnhop', 'exposed');
 }
 const statePath = (port: number, env?: NodeJS.ProcessEnv) => join(stateDir(env), `${port}.json`);
 export const logPath = (port: number, env?: NodeJS.ProcessEnv) => join(stateDir(env), `${port}.log`);
@@ -128,20 +134,20 @@ export function selfArgv(): string[] {
 }
 
 /** Shell command that runs vpnhop, for adapters' ProxyCommand-style hooks. */
-export function selfShell(env: NodeJS.ProcessEnv = process.env): string {
-  const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+export function selfShell(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  const q = platform === 'win32' ? (s: string) => `"${s.replace(/"/g, '""')}"` : (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
   return env.VPNHOP_LAUNCHER ? q(env.VPNHOP_LAUNCHER) : selfArgv().map(q).join(' ');
 }
 
 /** Starts a background relay for `e` and waits until it is listening. */
-export async function spawnRelay(e: Omit<Exposure, 'pid' | 'apps' | 'startedAt'>, env: NodeJS.ProcessEnv = process.env): Promise<Exposure> {
+export async function spawnRelay(e: Omit<Exposure, 'pid' | 'apps' | 'startedAt'>, env: NodeJS.ProcessEnv = process.env, waitSeconds = 30): Promise<Exposure> {
   mkdirSync(stateDir(env), { recursive: true, mode: 0o700 });
   const log = openSync(logPath(e.port, env), 'a', 0o600);
   const [node, script] = selfArgv();
-  const child = spawn(node!, [script!, '__relay', JSON.stringify(e)], { detached: true, stdio: ['ignore', 'pipe', log], env });
+  const child = spawn(node!, [script!, '__relay', JSON.stringify(e)], { detached: true, stdio: ['ignore', 'pipe', log], env, windowsHide: true });
   const ready = await new Promise<string>((resolve, reject) => {
     let out = '';
-    const timer = setTimeout(() => reject(new Error(`The relay didn't start within 20s; see ${logPath(e.port, env)}`)), 20_000);
+    const timer = setTimeout(() => reject(new Error(`The relay didn't start within ${waitSeconds}s; see ${logPath(e.port, env)}`)), waitSeconds * 1000);
     child.stdout!.on('data', (d: Buffer) => {
       out += d.toString();
       if (out.includes('\n')) {
@@ -170,13 +176,39 @@ const tail = (path: string) => {
   }
 };
 
+/** A fingerprint of this machine's network addresses, to notice a network change. */
+export function networkFingerprint(ifaces = networkInterfaces()): string {
+  return Object.entries(ifaces)
+    .flatMap(([name, list]) => (list ?? []).filter((a) => !a.internal).map((a) => `${name}=${a.address}`))
+    .sort()
+    .join(',');
+}
+
+/** True when the gap between two ticks means the machine was asleep (timers don't run while asleep). */
+export const sleptBetween = (lastTick: number, now: number, tickMs = TICK_MS) => now - lastTick > tickMs * 6;
+
 /** The background relay process (`vpnhop __relay <json>`). Prints "ready" once listening. */
 export async function runRelay(spec: Omit<Exposure, 'pid' | 'apps' | 'startedAt'>, tunnels: Tunnels, loadConfig: () => Config): Promise<void> {
   const log = (s: string) => process.stderr.write(`${new Date().toISOString()} ${s}\n`);
   let vpn = spec.vpn;
   let config = loadConfig();
   let upstream = { socksHost: '127.0.0.1', socksPort: 0 };
+  let userspace: UserspaceTunnel | undefined;
   const refresh = async () => {
+    const profile = getProfile(config, vpn);
+    if (isUserspace(profile)) {
+      if (userspace && userspace.child.exitCode === null && !userspace.child.signalCode) return;
+      userspace?.stop();
+      const { staged } = await tunnels.stageFor(vpn);
+      userspace = await startUserspace(profile, staged, stateDir(), profile.connectTimeoutSeconds ?? config.connectTimeoutSeconds, log);
+      upstream = { socksHost: '127.0.0.1', socksPort: userspace.port };
+      log(`userspace ${profile.type} client up on 127.0.0.1:${userspace.port}`);
+      return;
+    }
+    if (userspace) {
+      userspace.stop();
+      userspace = undefined;
+    }
     const info = await tunnels.proxy(vpn);
     upstream = { socksHost: info.host, socksPort: info.port };
   };
@@ -193,6 +225,7 @@ export async function runRelay(spec: Omit<Exposure, 'pid' | 'apps' | 'startedAt'
     refresh,
     log,
   }).catch((error: NodeJS.ErrnoException) => {
+    userspace?.stop();
     console.log(`error ${error.code === 'EADDRINUSE' ? `port ${spec.port} is already in use` : error.message}`);
     process.exit(1);
   });
@@ -203,10 +236,17 @@ export async function runRelay(spec: Omit<Exposure, 'pid' | 'apps' | 'startedAt'
   let appsEverTracked = false;
   let lastLease = Date.now();
   let leaseActivity = relay.lastActivity();
+  let lastTick = Date.now();
+  let wokeAt = 0;
+  let network = networkFingerprint();
+  let stopping = false;
   const stop = async (why: string) => {
+    if (stopping) return;
+    stopping = true;
     log(`stopping: ${why}`);
     clearInterval(timer);
     await relay.close();
+    userspace?.stop();
     if (readExposure(spec.port)?.pid === process.pid) removeExposure(spec.port);
     try {
       appendFileSync(join(stateDir(), 'history.log'), `${new Date().toISOString()} ${vpn} 127.0.0.1:${spec.port} stopped: ${why}\n`, { mode: 0o600 });
@@ -215,7 +255,8 @@ export async function runRelay(spec: Omit<Exposure, 'pid' | 'apps' | 'startedAt'
   };
   const reload = async () => {
     const latest = readExposure(spec.port);
-    if (!latest || latest.pid !== process.pid) return stop('its state file was removed');
+    // `vpnhop stop` removes the state file (the only signal Windows has); POSIX also gets SIGTERM.
+    if (!latest || latest.pid !== process.pid) return stop('stopped by vpnhop stop');
     state = latest;
     if (state.apps.length) appsEverTracked = true;
     if (latest.vpn !== vpn) {
@@ -227,12 +268,27 @@ export async function runRelay(spec: Omit<Exposure, 'pid' | 'apps' | 'startedAt'
   };
   const timer = setInterval(async () => {
     try {
+      const now = Date.now();
+      const slept = sleptBetween(lastTick, now);
+      lastTick = now;
+      const net = networkFingerprint();
+      const moved = net !== network;
+      network = net;
+      if (slept || moved) {
+        const what = slept ? 'woke from sleep' : 'network changed';
+        if ((state.onSleep ?? 'pause') === 'stop') return stop(what);
+        // Pause: the time asleep doesn't count as idle, and the tunnel is checked (and restarted) now.
+        log(`${what}: reconnecting`);
+        wokeAt = now;
+        await refresh().catch((error: Error) => log(`reconnect failed: ${error.message}`));
+      }
       await reload();
-      const why = stopReason(state, Date.now(), { active: relay.active(), lastActivity: relay.lastActivity(), appsEverTracked });
+      const lastActivity = Math.max(relay.lastActivity(), wokeAt);
+      const why = stopReason(state, now, { active: relay.active(), lastActivity, appsEverTracked });
       if (why) return stop(why);
       // Keep the tunnel's own lease alive while the port is in use.
-      if (Date.now() - lastLease >= LEASE_EVERY_MS && (relay.active() || relay.lastActivity() !== leaseActivity)) {
-        lastLease = Date.now();
+      if (now - lastLease >= LEASE_EVERY_MS && (relay.active() || relay.lastActivity() !== leaseActivity)) {
+        lastLease = now;
         leaseActivity = relay.lastActivity();
         await refresh().catch((error: Error) => log(`lease refresh failed: ${error.message}`));
       }
@@ -240,7 +296,90 @@ export async function runRelay(spec: Omit<Exposure, 'pid' | 'apps' | 'startedAt'
       log(`tick failed: ${(error as Error).message}`);
     }
   }, TICK_MS);
-  process.on('SIGHUP', () => void reload());
+  if (process.platform !== 'win32') process.on('SIGHUP', () => void reload());
   process.on('SIGTERM', () => void stop('stopped by vpnhop stop'));
   process.on('SIGINT', () => void stop('interrupted'));
+}
+
+export type PortClient = { pid: number; command: string; connections: number };
+
+/** Parses `lsof -nP -iTCP:<port> -sTCP:ESTABLISHED -Fpcn` into the processes connected to the port. */
+export function parseLsof(text: string, port: number, exclude: number): PortClient[] {
+  const by = new Map<number, PortClient>();
+  let pid = 0;
+  let command = '';
+  for (const line of text.split('\n')) {
+    const k = line[0];
+    const v = line.slice(1);
+    if (k === 'p') pid = Number(v);
+    else if (k === 'c') command = v;
+    else if (k === 'n' && pid !== exclude && new RegExp(`->(127\\.0\\.0\\.1|\\[::1\\]|localhost):${port}$`).test(v)) {
+      const c = by.get(pid) ?? { pid, command, connections: 0 };
+      c.connections++;
+      by.set(pid, c);
+    }
+  }
+  return [...by.values()];
+}
+
+/** Parses `ss -tnpH state established` lines into processes whose peer is the port. */
+export function parseSs(text: string, port: number, exclude: number): PortClient[] {
+  const by = new Map<number, PortClient>();
+  for (const line of text.split('\n')) {
+    const cols = line.trim().split(/\s+/);
+    // Recv-Q Send-Q Local Peer users:(("curl",pid=1,fd=3))
+    const peer = cols[3] ?? '';
+    if (!new RegExp(`^(127\\.0\\.0\\.1|\\[::1\\]):${port}$`).test(peer)) continue;
+    for (const m of line.matchAll(/\("([^"]+)",pid=(\d+)/g)) {
+      const pid = Number(m[2]);
+      if (pid === exclude) continue;
+      const c = by.get(pid) ?? { pid, command: m[1]!, connections: 0 };
+      c.connections++;
+      by.set(pid, c);
+    }
+  }
+  return [...by.values()];
+}
+
+/** Parses `netstat -ano -p TCP` (Windows): connections whose foreign address is the port. */
+export function parseNetstat(text: string, port: number, exclude: number): PortClient[] {
+  const by = new Map<number, PortClient>();
+  for (const line of text.split(/\r?\n/)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols[0] !== 'TCP' || cols[3] !== 'ESTABLISHED' || !new RegExp(`^(127\\.0\\.0\\.1|\\[::1\\]):${port}$`).test(cols[2] ?? '')) continue;
+    const pid = Number(cols[4]);
+    if (pid === exclude) continue;
+    const c = by.get(pid) ?? { pid, command: `pid ${pid}`, connections: 0 };
+    c.connections++;
+    by.set(pid, c);
+  }
+  return [...by.values()];
+}
+
+/** Which local processes are connected to an exposed port right now (best effort; empty if the tool is missing). */
+export function portClients(port: number, relayPid: number): PortClient[] {
+  const run = (cmd: string, args: string[]) => {
+    try {
+      return execFileSync(cmd, args, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch (error) {
+      // lsof exits 1 when nothing matches but still prints what it found.
+      const out = (error as { stdout?: string }).stdout;
+      return typeof out === 'string' ? out : undefined;
+    }
+  };
+  if (process.platform === 'win32') {
+    const text = run('netstat', ['-ano', '-p', 'TCP']);
+    if (text === undefined) return [];
+    const clients = parseNetstat(text, port, relayPid);
+    const names = run('tasklist', ['/FO', 'CSV', '/NH']) ?? '';
+    for (const c of clients) {
+      const m = new RegExp(`^"([^"]+)","${c.pid}"`, 'm').exec(names);
+      if (m) c.command = m[1]!;
+    }
+    return clients;
+  }
+  const lsof = run('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:ESTABLISHED', '-Fpcn']);
+  if (lsof !== undefined) return parseLsof(lsof, port, relayPid);
+  const ss = run('ss', ['-tnpH', 'state', 'established']);
+  return ss === undefined ? [] : parseSs(ss, port, relayPid);
 }

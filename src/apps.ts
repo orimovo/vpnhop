@@ -15,12 +15,15 @@ export const Adapter = z
   .object({
     description: z.string().optional(),
     gui: z.boolean().optional().describe('A long-running app: tracked, and exposure can stop when it quits.'),
-    command: z.union([Command, z.object({ darwin: Command.optional(), linux: Command.optional() }).strict()]).optional(),
+    command: z.union([Command, z.object({ darwin: Command.optional(), linux: Command.optional(), win32: Command.optional() }).strict()]).optional(),
     args: z.array(z.string()).optional().describe('Added after the command, before any args given after --.'),
     env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string()).optional(),
     files: z.record(z.string(), z.string()).optional().describe('Path → contents, written before launch (e.g. a browser profile).'),
     vars: z.record(z.string(), z.string()).optional().describe('Defaults for placeholders.'),
-    platformVars: z.object({ darwin: z.record(z.string(), z.string()).optional(), linux: z.record(z.string(), z.string()).optional() }).strict().optional(),
+    platformVars: z
+      .object({ darwin: z.record(z.string(), z.string()).optional(), linux: z.record(z.string(), z.string()).optional(), win32: z.record(z.string(), z.string()).optional() })
+      .strict()
+      .optional(),
   })
   .strict();
 export type Adapter = z.infer<typeof Adapter>;
@@ -52,14 +55,14 @@ export const BUILTIN_ADAPTERS: Record<string, Adapter> = {
   chromium: {
     description: 'Chrome, Edge, Brave, Chromium: own profile folder, SOCKS5 with remote DNS, WebRTC and QUIC off',
     gui: true,
-    command: { darwin: ['/Applications/{app}.app/Contents/MacOS/{app}'], linux: ['{linuxCommand}'] },
+    command: { darwin: ['/Applications/{app}.app/Contents/MacOS/{app}'], linux: ['{linuxCommand}'], win32: ['{winPath}'] },
     args: CHROMIUM_ARGS,
-    vars: { app: 'Google Chrome', linuxCommand: 'google-chrome' },
+    vars: { app: 'Google Chrome', linuxCommand: 'google-chrome', winPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' },
   },
   firefox: {
     description: 'Firefox: own profile with SOCKS5, remote DNS, WebRTC and HTTP/3 off',
     gui: true,
-    command: { darwin: ['/Applications/{app}.app/Contents/MacOS/firefox'], linux: ['firefox'] },
+    command: { darwin: ['/Applications/{app}.app/Contents/MacOS/firefox'], linux: ['firefox'], win32: ['C:\\Program Files\\Mozilla Firefox\\firefox.exe'] },
     args: ['-profile', '{profileDir}', '-no-remote'],
     vars: { app: 'Firefox' },
     files: {
@@ -99,17 +102,20 @@ export const BUILTIN_ADAPTERS: Record<string, Adapter> = {
 
 /** Names `vpnhop open` knows without an app profile. */
 export const KNOWN_APPS: Record<string, AppProfile> = {
-  chrome: { adapter: 'chromium', vars: { app: 'Google Chrome', linuxCommand: 'google-chrome' } },
-  chromium: { adapter: 'chromium', vars: { app: 'Chromium', linuxCommand: 'chromium' } },
-  edge: { adapter: 'chromium', vars: { app: 'Microsoft Edge', linuxCommand: 'microsoft-edge' } },
-  brave: { adapter: 'chromium', vars: { app: 'Brave Browser', linuxCommand: 'brave-browser' } },
+  chrome: { adapter: 'chromium', vars: { app: 'Google Chrome', linuxCommand: 'google-chrome', winPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' } },
+  chromium: { adapter: 'chromium', vars: { app: 'Chromium', linuxCommand: 'chromium', winPath: 'chromium.exe' } },
+  edge: { adapter: 'chromium', vars: { app: 'Microsoft Edge', linuxCommand: 'microsoft-edge', winPath: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' } },
+  brave: { adapter: 'chromium', vars: { app: 'Brave Browser', linuxCommand: 'brave-browser', winPath: 'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe' } },
   firefox: { adapter: 'firefox' },
   ssh: { adapter: 'ssh' },
 };
 
 const xdg = (name: string, fallback: string, env: NodeJS.ProcessEnv) => env[name] || join(homedir(), fallback);
 export const adaptersDir = (config: Config) => join(dirname(config.path), 'adapters');
-export const appsDataDir = (env: NodeJS.ProcessEnv = process.env) => join(xdg('XDG_DATA_HOME', '.local/share', env), 'vpnhop', 'apps');
+export const appsDataDir = (env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform) =>
+  platform === 'win32' && !env.XDG_DATA_HOME
+    ? join(env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'vpnhop', 'apps')
+    : join(xdg('XDG_DATA_HOME', '.local/share', env), 'vpnhop', 'apps');
 
 export type AdapterInfo = { name: string; adapter: Adapter; source: 'built-in' | string };
 
@@ -155,8 +161,10 @@ export function resolveApp(config: Config, name: string, env: NodeJS.ProcessEnv 
 }
 
 export function onPath(cmd: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (cmd.includes('/')) return isExecutable(cmd);
-  return (env.PATH ?? '').split(delimiter).some((d) => d && isExecutable(join(d, cmd)));
+  if (isAbsolute(cmd) || cmd.includes('/')) return isExecutable(cmd);
+  // Windows looks for name.exe, name.cmd, ... in each PATH folder.
+  const exts = process.platform === 'win32' ? ['', ...(env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';')] : [''];
+  return (env.PATH ?? env.Path ?? '').split(delimiter).some((d) => d && exts.some((x) => isExecutable(join(d, cmd + x))));
 }
 
 function isExecutable(path: string): boolean {
@@ -210,8 +218,8 @@ export function planLaunch(input: PlanInput): LaunchPlan {
   const a = info.adapter;
   const where = `adapter "${info.name}" (${info.source})`;
   const isolated = app.profile.isolated ?? true;
-  const profileDir = join(appsDataDir(input.env), isolated ? app.name : `${app.profile.adapter}-shared`);
-  const plat = platform === 'darwin' || platform === 'linux' ? platform : undefined;
+  const profileDir = join(appsDataDir(input.env, platform), isolated ? app.name : `${app.profile.adapter}-shared`);
+  const plat = platform === 'darwin' || platform === 'linux' || platform === 'win32' ? platform : undefined;
   const values: Record<string, string> = {
     ...(a.vars ?? {}),
     ...((plat && a.platformVars?.[plat]) ?? {}),
@@ -236,7 +244,7 @@ export function planLaunch(input: PlanInput): LaunchPlan {
   const env = Object.fromEntries(Object.entries(a.env ?? {}).map(([k, v]) => [k, fill(v, values, where)]));
   const files = Object.entries(a.files ?? {}).map(([p, c]) => {
     const path = fill(p, values, where);
-    if (!isAbsolute(path)) throw new Error(`${where}: file path must be absolute (start with {profileDir}): ${p}`);
+    if (!isAbsolute(path) && !/^[A-Za-z]:\\/.test(path)) throw new Error(`${where}: file path must be absolute (start with {profileDir}): ${p}`);
     return { path, contents: fill(c, values, where) };
   });
   return { name: app.name, adapter: info.name, gui: !!a.gui, argv: [...argv, ...input.passthrough], env, files, profileDir };

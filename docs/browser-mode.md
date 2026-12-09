@@ -31,6 +31,10 @@ The first of these rules to fire closes the port. The tunnel then stops itself w
 | Time limit | Off | `expose --for 2h` |
 | By hand | | `vpnhop stop` |
 
+Sleep and network changes: when the machine wakes or its network addresses change, the relay reconnects the tunnel and restarts the idle clock, so apps keep the same port. Set `browserMode.onSleep` to `"stop"` to close the port instead.
+
+`vpnhop exposed` lists the processes connected to the port right now (lsof or ss; netstat on Windows), and `--json` includes them as `clients`.
+
 Running apps keep the port up even when idle. `~/.local/state/vpnhop/exposed/history.log` records why each exposure stopped, and `<port>.log` beside it holds the relay's log.
 
 ## Apps
@@ -84,9 +88,22 @@ Placeholders, filled in every field: `{host}`, `{port}`, `{socks}` (`socks5://12
 
 `vpnhop pipe [--proxy 127.0.0.1:1080] <host> <port>` connects stdin and stdout to a host through the port, for tools that take a proxy command.
 
+## Without Docker
+
+A WireGuard or OpenConnect profile with `"runtime": "userspace"` runs its client on your machine instead of in a container, for browser mode only (`connect` and `http_request` still need Docker):
+
+- WireGuard uses [wireproxy](https://github.com/whyvl/wireproxy), which serves the tunnel as SOCKS5 without a network interface.
+- OpenConnect uses `openconnect --script-tun` with [ocproxy](https://github.com/cernekee/ocproxy).
+
+Neither needs admin rights. The secrets go to owner-only files in a private folder that is removed as soon as the client is up, never on the command line. vpnhop says how to install the binaries when they are missing.
+
+## Windows
+
+Browser mode works on Windows: state lives under `%LOCALAPPDATA%\vpnhop`, the Chrome-family and Firefox adapters use the Windows install paths (override with `--app` or `vars.winPath`), and an adapter's `command` can have a `win32` entry. keyhop is macOS only, so use `env`, `file` or `command` secrets.
+
 ## Limits
 
 - ⚠️ Any local process can use the port while it is open. Chrome can't send SOCKS credentials, so the port has none; it listens on loopback only and closes itself when idle.
 - Pages and cookies from one VPN stay in a browser after `switch vpn`; reload its tabs.
 - Apps that ignore proxy settings (Node's built-in `fetch`, some Electron apps) need an adapter that configures them another way, or can't use browser mode.
-- macOS and Linux. Sleep and network changes don't pause the port yet.
+- On Windows, `vpnhop refresh` doesn't recycle servers.

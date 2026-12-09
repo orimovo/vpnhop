@@ -52,6 +52,7 @@ const WireGuardProfile = z
     type: z.literal('wireguard'),
     config: ConfigSource.describe('Path to a wg-quick .conf file, or { keyhop } holding its contents.'),
     privateKey: SecretRef.optional().describe('Replaces/sets [Interface] PrivateKey.'),
+    runtime: z.enum(['docker', 'userspace']).optional().describe('userspace: run without Docker through wireproxy (browser mode only).'),
     ...common,
   })
   .strict();
@@ -70,6 +71,7 @@ const OpenConnectProfile = z
     authGroup: z.string().optional(),
     userAgent: z.string().optional(),
     extraArgs: z.array(z.string()).optional(),
+    runtime: z.enum(['docker', 'userspace']).optional().describe('userspace: run without Docker through openconnect + ocproxy (browser mode only).'),
     ...common,
   })
   .strict();
@@ -109,6 +111,7 @@ export const BrowserMode = z
     route: z.enum(['split', 'all']).optional().describe('split: only allowHosts through the VPN, the rest direct. all: everything through the VPN.'),
     idleMinutes: z.number().int().min(1).max(24 * 60).optional().describe('Stop exposing after this long with no connection. Default 30.'),
     stopWhenAppsClose: z.boolean().optional().describe('Stop exposing once every app vpnhop open started has quit. Default true.'),
+    onSleep: z.enum(['pause', 'stop']).optional().describe('After the machine sleeps or the network changes: pause (reconnect, restart the idle clock) or stop. Default pause.'),
   })
   .strict();
 export type BrowserMode = z.infer<typeof BrowserMode>;

@@ -1,4 +1,4 @@
-// Code synced from orimovo/standards@6d0df0c6132a cli/ts/clikit by cli/sync.sh. DO NOT EDIT.
+// Code synced from orimovo/standards@8a79c5c7a867 cli/ts/clikit by cli/sync.sh. DO NOT EDIT.
 
 /**
  * The orimovo CLI standard's TypeScript kit (orimovo/standards cli/ts/clikit), a port of cli/go/clikit:

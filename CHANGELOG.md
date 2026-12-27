@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2
+
+- Let e2e runs share a Docker host instead of cancelling each other (#15)
+
 ## 0.4.1
 
 - Fix doubled key presses in menus and getcwd noise on update (#12)
